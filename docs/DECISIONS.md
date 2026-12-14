@@ -1,54 +1,54 @@
-# Quyết định thiết kế
+# Design decisions
 
-## 1. Rust xử lý tất cả, Python chỉ là cửa vào
+## 1. Rust handles everything; Python is only the entry point
 
-uvicorn được giữ lại để lệnh deploy không đổi (`uvicorn app.main:app --host 0.0.0.0 --port 8000`, code nằm trong `app/`), nhưng không xử lý gì trong Python.
-Nếu chia logic cho cả hai bên thì một lỗi có thể nằm ở hai nơi, còn log và timeout sẽ bị lặp lại.
-Hệ quả: Swagger, validate, access log, timeout đều do Rust làm; uvicorn tắt access log của mình (`GATEWAY_ACCESS_LOG`).
+uvicorn stays so the deploy command doesn't change (`uvicorn app.main:app --host 0.0.0.0 --port 8000`, code lives in `app/`), but no request handling happens in Python.
+If the logic were split across both sides, a bug could live in two places, and logging and timeouts would be duplicated.
+As a result, Swagger, validation, access logs and timeouts are all done in Rust; uvicorn turns off its own access log (`GATEWAY_ACCESS_LOG`).
 
-## 2. Gateway là ASGI thuần, không dùng FastAPI
+## 2. The gateway is plain ASGI, not FastAPI
 
-Gateway chỉ cần lifespan và một catch-all, nên không cần router, validate hay OpenAPI của FastAPI.
-Bỏ FastAPI thì ít dependency hơn và bớt một lớp xử lý trên mỗi request.
+The gateway only needs lifespan and a catch-all route, so it has no use for FastAPI's router, validation or OpenAPI.
+Dropping FastAPI means fewer dependencies and one less layer on every request.
 
-## 3. Unix socket mặc định, TCP là tùy chọn
+## 3. Unix socket by default, TCP optional
 
-- Mỗi worker uvicorn có socket riêng trong một thư mục tạm riêng, nên chạy `--workers N` không đụng cổng.
-- Bên ngoài container (hay các process khác) không gọi thẳng được vào backend, bỏ qua gateway.
-- Bỏ được phần overhead TCP trên loopback.
+- Each uvicorn worker gets its own socket in its own temp directory, so `--workers N` never fights over a port.
+- Nothing outside the container (or other processes) can call the backend directly and bypass the gateway.
+- It avoids the TCP overhead on loopback.
 
-TCP (`RUST_BACKEND_TRANSPORT=tcp`, cổng trống ngẫu nhiên hoặc `RUST_BACKEND_PORT`) dùng cho nền tảng không có Unix socket hoặc khi cần gọi thẳng backend.
+TCP (`RUST_BACKEND_TRANSPORT=tcp`, on a random free port or `RUST_BACKEND_PORT`) is for platforms without Unix sockets, or when you need to call the backend directly.
 
-## 4. Stream nguyên vẹn
+## 4. Streams pass through untouched
 
-- Response được chuyển nguyên byte (`aiter_raw`): giữ nguyên `content-encoding` và header trùng tên (`set-cookie`).
-- Gateway xóa header mặc định của httpx: request phải đi tiếp với header của client, không phải của httpx (nếu không, httpx sẽ tự xin gzip thay cho client).
-- Body nhận trong một lần thì gửi bằng bytes (có `content-length`); body nhiều chunk thì stream tiếp.
-- Gateway thêm `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`; `ClientIp` trong Rust đọc lại các header này.
+- Responses are forwarded as raw bytes (`aiter_raw`): `content-encoding` and repeated headers (`set-cookie`) are preserved.
+- The gateway strips httpx's default headers: the request must go on with the client's headers, not httpx's (otherwise httpx would ask for gzip on the client's behalf).
+- A body received in one piece is sent as bytes (with `content-length`); a multi-chunk body is streamed on.
+- The gateway adds `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`; `ClientIp` in Rust reads them back.
 
-## 5. Vòng đời process
+## 5. Process lifecycle
 
-- Binary chạy trong session riêng (`start_new_session`): Ctrl+C chỉ đến uvicorn, rồi uvicorn gửi SIGTERM cho Rust theo thứ tự (Rust drain xong mới dừng).
-- `PR_SET_PDEATHSIG` (Linux): nếu worker Python bị SIGKILL thì Rust cũng nhận SIGTERM, không bị bỏ lại thành process mồ côi.
-- Backend chết ngoài ý muốn thì gateway thoát với mã 1 để orchestrator restart container. Không tự restart backend bên trong, vì như vậy sẽ che mất lỗi.
+- The binary runs in its own session (`start_new_session`): Ctrl+C reaches only uvicorn, which then sends SIGTERM to Rust in order (Rust finishes draining before it stops).
+- `PR_SET_PDEATHSIG` (Linux): if the Python worker is SIGKILLed, Rust still gets SIGTERM instead of being left behind as an orphan.
+- If the backend dies unexpectedly, the gateway exits with code 1 so the orchestrator restarts the container. It does not restart the backend internally, because that would hide the failure.
 
-## 6. Bố cục axum: theo tính năng, chia lớp
+## 6. axum layout: by feature, in layers
 
-`modules/<tính năng>/{handlers, schemas, service, repository, error}`. Thêm tính năng không phải sửa code của tính năng khác; HTTP chỉ nằm trong `handlers.rs`; status code chỉ được quyết định trong `error.rs`.
-`AppState` + `FromRef` để mỗi handler lấy đúng phần state nó dùng.
-`lib.rs::build_app` được cả `main.rs` và test dùng, nên test chạy đúng router thật kèm middleware thật.
+`modules/<feature>/{handlers, schemas, service, repository, error}`. Adding a feature never touches another feature's code; HTTP lives only in `handlers.rs`; status codes are decided only in `error.rs`.
+`AppState` + `FromRef` let each handler take exactly the part of the state it uses.
+`lib.rs::build_app` is used by both `main.rs` and the tests, so tests run the real router with the real middleware.
 
-## 7. Một dạng lỗi JSON
+## 7. One JSON error shape
 
-`{status_code, error, message, details?}` dùng cho lỗi nghiệp vụ, extractor bị từ chối, 404/405, timeout, panic, và cả lỗi của gateway.
-Client chỉ cần một cách xử lý lỗi. `Internal` không bao giờ lộ chi tiết ra ngoài.
+`{status_code, error, message, details?}` is used for business errors, rejected extractors, 404/405, timeouts, panics, and gateway errors too.
+Clients need only one way to handle errors. `Internal` never leaks details.
 
-## 8. OpenAPI sinh từ code (utoipa)
+## 8. OpenAPI generated from code (utoipa)
 
-Route và tài liệu được khai báo cùng một chỗ (`#[utoipa::path]` + `routes!`), nên không bị lệch nhau.
-Swagger UI / ReDoc lấy asset từ CDN: không phải tải asset khi build, binary nhỏ hơn.
+Routes and their docs are declared in the same place (`#[utoipa::path]` + `routes!`), so they can't drift apart.
+Swagger UI / ReDoc load their assets from a CDN: nothing to download at build time, and the binary stays smaller.
 
 ## 9. Workspace + `[workspace.dependencies]`
 
-Mọi service dùng cùng một version axum/tokio/serde. Nâng version chỉ sửa ở một chỗ.
-`Cargo.lock` được commit vì đây là các binary.
+Every service uses the same axum/tokio/serde versions. Upgrading means editing one place.
+`Cargo.lock` is committed because these are binaries.
