@@ -1,0 +1,31 @@
+[package]
+name = "example-api"
+description = "Template service on prf-core: copy it with scripts/new-service.sh, then replace modules/todos with your own features."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "example-api"
+path = "src/main.rs"
+
+[dependencies]
+prf-core.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+prf-core = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

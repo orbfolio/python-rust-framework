@@ -1,0 +1,3 @@
+# uvicorn wrapper (app/): spawns the Rust binary and forwards every request to it. No logic here.
+uvicorn[standard]>=0.30
+httpx>=0.27
