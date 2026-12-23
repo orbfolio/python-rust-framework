@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from . import observability
 from .backend import Backend
 from .config import Settings
 from .proxy import error_response, forward
@@ -26,6 +27,7 @@ def create_app(settings: Settings | None = None):
         while True:
             message = await receive()
             if message["type"] == "lifespan.startup":
+                observability.start_log_center(settings)
                 backend = Backend(settings)
                 client = backend.client()
                 try:
@@ -36,6 +38,7 @@ def create_app(settings: Settings | None = None):
                     logger.error("backend failed to start: %s", exc)
                     await backend.stop()
                     await client.aclose()
+                    observability.stop_log_center()  # flush the error above
                     await send({"type": "lifespan.startup.failed", "message": str(exc)})
                     return
                 state.update(backend=backend, client=client)
@@ -45,6 +48,7 @@ def create_app(settings: Settings | None = None):
                 if "backend" in state:
                     await state["backend"].stop()
                     await state["client"].aclose()
+                observability.stop_log_center()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 

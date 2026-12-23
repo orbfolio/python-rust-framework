@@ -10,4 +10,5 @@ backend is unreachable, too slow, or the body is too large (same JSON shape as R
     backend.py  spawn the binary, wait until healthy, watch it, stop it
     proxy.py    stream one request to the backend and its response back
     config.py   settings from the environment
+    observability.py  the gateway's own error records to the ELK log center
 """

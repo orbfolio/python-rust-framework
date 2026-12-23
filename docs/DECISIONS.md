@@ -52,3 +52,10 @@ Swagger UI / ReDoc load their assets from a CDN: nothing to download at build ti
 
 Every service uses the same axum/tokio/serde versions. Upgrading means editing one place.
 `Cargo.lock` is committed because these are binaries.
+
+## 10. APM and the log center live in Rust, over open protocols
+
+Rust handles every request, so it is the only place that knows the route, the status and the error; the gateway ships only its own records (process start and death).
+There is no Elastic APM agent for Rust, but APM Server speaks OTLP: `tracing-opentelemetry` turns the access-log `request` span into the transaction, and any span a handler opens into its children. Another OTLP backend would need only a different URL.
+The log center is a `tracing` layer posting to Elasticsearch's `_bulk` API from its own thread: bounded queue, records dropped when full, failures on stderr (never through `tracing`, which would loop). Each layer has its own filter, so `LOG_LEVEL=warn` on stdout does not turn off APM transactions, and `ELK_LOG_LEVEL` does not change what stdout shows.
+Bulk actions are `create`, not `index`, so a prefix matching a data-stream template (`logs-*-*`) works too.

@@ -13,6 +13,7 @@ import tempfile
 
 import httpx
 
+from . import observability
 from .config import Settings
 
 logger = logging.getLogger("gateway")
@@ -111,6 +112,7 @@ class Backend:
             code = await asyncio.to_thread(proc.wait)
             if not self._stopping:
                 logger.error("%s exited with code %s; stopping the gateway", self.settings.backend_bin, code)
+                observability.stop_log_center()  # os._exit skips every cleanup: ship the line above first
                 os._exit(1)
 
         self._watcher = asyncio.create_task(_watch(self.proc))

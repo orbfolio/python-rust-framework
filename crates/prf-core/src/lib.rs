@@ -11,7 +11,7 @@
 //! - [`openapi`]: `/openapi.json`, `/docs` (Swagger UI) and `/redoc`;
 //! - [`health`]: `/healthz`, the probe the uvicorn gateway waits for;
 //! - [`server`]: bind TCP or a Unix socket, serve, drain on SIGTERM / Ctrl+C;
-//! - [`telemetry`]: `tracing` to stdout as text or JSON.
+//! - [`telemetry`]: `tracing` to stdout as text or JSON, Elastic APM traces, ELK log center.
 
 pub mod config;
 pub mod error;

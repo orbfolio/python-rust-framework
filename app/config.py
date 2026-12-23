@@ -14,6 +14,17 @@ def _str(name: str, default: str = "") -> str:
     return os.getenv(name, "").strip() or default
 
 
+def _flag(name: str, default: bool) -> bool:
+    """Same spellings as the Rust side: 1 / true / yes / on, any case."""
+    value = os.getenv(name, "").strip().lower()
+    return value in ("1", "true", "yes", "on") if value else default
+
+
+def _level(name: str, default: str) -> str:
+    value = _str(name, default).upper()
+    return {"WARN": "WARNING", "FATAL": "CRITICAL"}.get(value, value)
+
+
 @dataclass(frozen=True)
 class Settings:
     """
@@ -34,6 +45,11 @@ class Settings:
                                   variable sets the Rust limit: the gateway answers 413 itself,
                                   before the body reaches Rust, because a backend that rejects
                                   a body mid-upload resets the connection and the 413 is lost.
+
+    Log center (the gateway's own records; Rust ships its own, see app/observability.py):
+    ENABLE_LOG_CENTER, ELK_LOG_NODE, ELK_LOG_INDEX_PREFIX (default logs-<service>), ELK_LOG_USER,
+    ELK_LOG_PASSWORD, ELK_LOG_LEVEL (default ERROR), ELK_LOG_VERIFY_SSL (default true).
+    The service name is ELASTIC_APM_SERVICE_NAME, else SERVICE_NAME; the environment APP_ENV.
     """
 
     backend_url: str = field(default_factory=lambda: _str("RUST_BACKEND_URL"))
@@ -52,6 +68,17 @@ class Settings:
         default_factory=lambda: _str("GATEWAY_ACCESS_LOG", "false").lower() in ("1", "true", "yes", "on"))
     body_limit: int = field(default_factory=lambda: int(_float("BODY_LIMIT_BYTES", 2 * 1024 * 1024)))
 
+    service_name: str = field(
+        default_factory=lambda: _str("ELASTIC_APM_SERVICE_NAME") or _str("SERVICE_NAME", "prf-service"))
+    environment: str = field(default_factory=lambda: _str("APP_ENV", "local"))
+    log_center_enabled: bool = field(default_factory=lambda: _flag("ENABLE_LOG_CENTER", False))
+    elk_log_node: str = field(default_factory=lambda: _str("ELK_LOG_NODE"))
+    elk_log_index_prefix: str = field(default_factory=lambda: _str("ELK_LOG_INDEX_PREFIX"))
+    elk_log_user: str = field(default_factory=lambda: _str("ELK_LOG_USER"))
+    elk_log_password: str = field(default_factory=lambda: os.getenv("ELK_LOG_PASSWORD", ""), repr=False)
+    elk_log_level: str = field(default_factory=lambda: _level("ELK_LOG_LEVEL", "ERROR"))
+    elk_log_verify_ssl: bool = field(default_factory=lambda: _flag("ELK_LOG_VERIFY_SSL", True))
+
     @property
     def spawn(self) -> bool:
         return not self.backend_url
@@ -59,3 +86,7 @@ class Settings:
     def __post_init__(self) -> None:
         if self.transport not in ("uds", "tcp"):
             raise ValueError(f"RUST_BACKEND_TRANSPORT must be uds or tcp, not {self.transport!r}")
+        if self.elk_log_level not in ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"):
+            raise ValueError(f"ELK_LOG_LEVEL must be ERROR, WARNING, INFO or DEBUG, not {self.elk_log_level!r}")
+        if not self.elk_log_index_prefix:  # frozen: set the derived default once
+            object.__setattr__(self, "elk_log_index_prefix", f"logs-{self.service_name}")

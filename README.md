@@ -70,6 +70,7 @@ Register it with `.routes(routes!(handlers::create))`; the route and its OpenAPI
 - Middleware: request id, access log, panic catching, CORS, gzip, body limit, timeout.
 - `/docs`, `/redoc`, `/openapi.json`, `/healthz`.
 - TCP or Unix socket serving with graceful shutdown; text or JSON logs.
+- Elastic APM (one transaction per request, `METHOD /route/{param}`) and the ELK log center, both from env vars; see [Observability](#observability).
 - `env_config!` for typed config that fails fast on bad values; `TestClient` for in-process tests.
 
 ```json
@@ -90,6 +91,18 @@ All variables are listed in [.env.example](.env.example). The most common ones:
 | `RUST_BACKEND_BIN` | `example-api` | Binary the gateway spawns |
 | `RUST_BACKEND_URL` | – | Use a running backend instead of spawning |
 | `RUST_BACKEND_TRANSPORT` | `uds` | `uds` or `tcp` |
+| `ELASTIC_APM_*` | off | Request traces to Elastic APM |
+| `ENABLE_LOG_CENTER`, `ELK_LOG_*` | off | Error records to Elasticsearch |
+
+## Observability
+
+Both are off by default, configured only by env vars, and can never fail or slow a request: they queue in memory, drop when full, send from their own thread, and report an unreachable server on stderr at most once a minute.
+
+**Elastic APM** (`ELASTIC_APM_ENABLED`, `ELASTIC_APM_SERVER_URL`, `ELASTIC_APM_SERVICE_NAME`, `ELASTIC_APM_SECRET_TOKEN`): Rust sends traces over OTLP/HTTP, which APM Server accepts natively. Each request is one transaction named after its route template, with status code and errors; an incoming `traceparent` header continues the caller's trace. `tracing` spans opened inside a handler (`#[tracing::instrument]`) show up as its spans.
+
+**Log center** (`ENABLE_LOG_CENTER`, `ELK_LOG_NODE`, `ELK_LOG_INDEX_PREFIX`, `ELK_LOG_USER`, `ELK_LOG_PASSWORD`, `ELK_LOG_LEVEL`, `ELK_LOG_VERIFY_SSL`): every record at `ELK_LOG_LEVEL` and above (default `ERROR`) is indexed into `<prefix>-YYYY.MM.DD` with the `_bulk` API. Rust records carry `request_id`, the span fields and, with APM on, `trace.id` to jump to the transaction in Kibana. The gateway ships its own errors (backend failed to start, died, unreachable) to the same index.
+
+A service's `main.rs` keeps what `telemetry::init` returns and calls `telemetry.shutdown()` after the server stops, so queued records are flushed.
 
 ## Using it in another repo
 
@@ -108,6 +121,7 @@ Runs as non-root with JSON logs and a `/healthz` healthcheck. One uvicorn worker
 ## Limitations
 
 - WebSockets are not proxied (closed with code 1011).
-- No built-in OpenTelemetry, DB pool or message queue; add them to the service's `AppState`.
+- No built-in DB pool or message queue; add them to the service's `AppState`.
+- APM covers the Rust service only; the gateway's few milliseconds are not part of the transaction.
 
 Design rationale: [docs/DECISIONS.md](docs/DECISIONS.md).
