@@ -4,39 +4,24 @@ use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::Instrument;
+use tracing::{Instrument, field::Empty};
 
-/// Runs the request inside a `request{request_id, method, path}` span (every log line of the
-/// handler carries it) and logs `client "METHOD /path?query" status latency` on target
-/// `access`, except for the paths in `skip`.
-///
-/// The span is also the request's Elastic APM transaction (see [`crate::telemetry`]): named
-/// `METHOD /route/{param}`, kind `server`, with the OpenTelemetry HTTP attributes, and an error
-/// status on 5xx. Those attributes are added only while APM is on. A caller's `traceparent` header makes it part of the caller's trace.
+/// Runs the request inside a `request{request_id, method, path}` span and logs
+/// `client "METHOD /path?query" status latency` on target `access` (except for `skip`). While
+/// APM is on, the span is the request's transaction, with the OpenTelemetry HTTP attributes.
 pub async fn access_log(State(skip): State<Arc<[String]>>, request: Request, next: Next) -> Response {
     let start = Instant::now();
     let (parts, body) = request.into_parts();
-    let client = ClientIp::from_parts(&parts);
-    let RequestId(request_id) = RequestId::from_parts(&parts);
-    let method = parts.method.clone();
-    let path = parts.uri.path().to_string();
+    let (client, RequestId(request_id)) = (ClientIp::from_parts(&parts), RequestId::from_parts(&parts));
+    let (method, path) = (parts.method.clone(), parts.uri.path().to_string());
     let target = parts.uri.path_and_query().map_or_else(|| path.clone(), ToString::to_string);
     let span = if crate::telemetry::apm_active() {
         // The route template keeps APM's transaction list short (`/todos/{id}`, not one per id).
         let route = parts.extensions.get::<MatchedPath>().map(|m| m.as_str().to_string());
-        let span = tracing::info_span!(
-            "request",
-            %request_id,
-            %method,
-            %path,
-            "otel.name" = %format!("{method} {}", route.as_deref().unwrap_or(&path)),
-            "otel.kind" = "server",
-            "http.request.method" = %method,
-            "url.path" = %path,
-            "http.route" = route.as_deref(),
-            "http.response.status_code" = tracing::field::Empty,
-            "otel.status_code" = tracing::field::Empty,
-        );
+        let name = format!("{method} {}", route.as_deref().unwrap_or(&path));
+        let span = tracing::info_span!("request", %request_id, %method, %path, "otel.name" = %name, "otel.kind" = "server",
+            "http.request.method" = %method, "url.path" = %path, "http.route" = route.as_deref(),
+            "http.response.status_code" = Empty, "otel.status_code" = Empty);
         crate::telemetry::continue_trace(&span, &parts.headers);
         span
     } else {

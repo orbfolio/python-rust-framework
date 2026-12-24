@@ -1,14 +1,5 @@
-//! The standard middleware stack, applied once to the finished router by [`apply`].
-//!
-//! From the outside in, a request goes through:
-//!
-//! 1. request id: keeps the caller's `x-request-id`, or sets a UUID, and echoes it back;
-//! 2. access log: one line per request, inside a `request` span carrying the id;
-//! 3. panic guard: a panicking handler answers a JSON 500, the server keeps running;
-//! 4. CORS (`CORS_ORIGINS`), gzip (`COMPRESSION`), body limit (`BODY_LIMIT_BYTES`);
-//! 5. timeout (`REQUEST_TIMEOUT_SECONDS`): 504 in the JSON error shape.
-//!
-//! Unknown routes and methods answer 404 / 405 in the same shape.
+//! The standard middleware stack. From the outside in: request id, access log, panic guard
+//! (JSON 500), CORS, gzip, body limit, timeout (JSON 504); unknown routes / methods: 404 / 405.
 
 mod access_log;
 mod timeout;
@@ -23,22 +14,23 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use std::any::Any;
 use std::sync::Arc;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{AllowOrigin, Any as AnyOrigin, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
+async fn fallback(status: StatusCode, message: &str) -> AppError {
+    AppError::Status { status, message: message.into() }
+}
+
 /// Adds the fallbacks and the whole standard stack to a finished (stateless) router.
 pub fn apply(router: Router, config: &HttpConfig) -> Router {
     let mut router = router
-        .fallback(|| async { AppError::Status { status: StatusCode::NOT_FOUND, message: "Not Found".into() } })
-        .method_not_allowed_fallback(|| async {
-            AppError::Status { status: StatusCode::METHOD_NOT_ALLOWED, message: "Method Not Allowed".into() }
-        });
+        .fallback(|| fallback(StatusCode::NOT_FOUND, "Not Found"))
+        .method_not_allowed_fallback(|| fallback(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"));
     if !config.request_timeout.is_zero() {
         router = router.layer(from_fn_with_state(config.request_timeout, timeout));
     }
@@ -51,30 +43,22 @@ pub fn apply(router: Router, config: &HttpConfig) -> Router {
     }
     let skip: Arc<[String]> = config.access_log_skip.clone().into();
     router
-        .layer(CatchPanicLayer::custom(panic_response))
+        .layer(CatchPanicLayer::custom(|panic: Box<dyn std::any::Any + Send>| -> Response {
+            let detail =
+                panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+            AppError::internal(format!("handler panicked: {}", detail.unwrap_or("unknown panic"))).into_response()
+        }))
         .layer(from_fn_with_state(skip, access_log))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
 }
 
-/// `None` when no origin is configured; `*` allows any origin.
+/// `None` without origins; `*` allows any.
 pub fn cors(origins: &[String]) -> Option<CorsLayer> {
-    if origins.is_empty() {
-        return None;
-    }
-    let allow = if origins.iter().any(|o| o == "*") {
-        AllowOrigin::any()
-    } else {
-        AllowOrigin::list(origins.iter().filter_map(|o| HeaderValue::from_str(o).ok()))
+    let allow = match origins {
+        [] => return None,
+        _ if origins.iter().any(|o| o == "*") => AllowOrigin::any(),
+        _ => AllowOrigin::list(origins.iter().filter_map(|o| HeaderValue::from_str(o).ok())),
     };
-    Some(CorsLayer::new().allow_origin(allow).allow_methods(AnyOrigin).allow_headers(AnyOrigin))
-}
-
-fn panic_response(panic: Box<dyn Any + Send + 'static>) -> Response {
-    let detail = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("unknown panic");
-    AppError::internal(format!("handler panicked: {detail}")).into_response()
+    Some(CorsLayer::new().allow_origin(allow).allow_methods(Any).allow_headers(Any))
 }

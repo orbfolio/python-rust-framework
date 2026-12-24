@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -20,27 +21,22 @@ logger = logging.getLogger("gateway")
 
 
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
 def _die_with_parent() -> None:
     """Linux: SIGTERM the backend if this worker dies without cleaning up (SIGKILL, OOM)."""
-    try:
+    with contextlib.suppress(OSError, AttributeError):
         import ctypes
 
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-    except (OSError, AttributeError):
-        pass
 
 
 class Backend:
-    """One Rust process per uvicorn worker (or none, with RUST_BACKEND_URL).
-
-    Over a Unix socket in a private temp dir by default, so several workers never collide
-    on a port and nothing else on the host can reach the backend.
-    """
+    """One Rust process per uvicorn worker (none with RUST_BACKEND_URL), on a Unix socket in a
+    private temp dir by default: workers never collide on a port, nothing else can reach it."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -52,17 +48,16 @@ class Backend:
     def client(self) -> httpx.AsyncClient:
         s = self.settings
         limits = httpx.Limits(max_connections=None, max_keepalive_connections=s.max_keepalive)
-        timeout = httpx.Timeout(s.proxy_timeout, connect=s.connect_timeout)
+        self.uds = None
         if s.spawn and s.transport == "uds":
             self._tmpdir = tempfile.mkdtemp(prefix="prf-")
             self.uds = os.path.join(self._tmpdir, "backend.sock")
-            transport = httpx.AsyncHTTPTransport(uds=self.uds, limits=limits)
             base_url = "http://backend"
         else:
-            self.uds = None
             self.port = s.backend_port or _free_port()
-            transport = httpx.AsyncHTTPTransport(limits=limits)
             base_url = s.backend_url or f"http://127.0.0.1:{self.port}"
+        transport = httpx.AsyncHTTPTransport(uds=self.uds, limits=limits)
+        timeout = httpx.Timeout(s.proxy_timeout, connect=s.connect_timeout)
         client = httpx.AsyncClient(base_url=base_url, transport=transport, timeout=timeout)
         # No default headers (Accept-Encoding, User-Agent...): forward the caller's, not httpx's.
         client.headers.clear()
@@ -78,8 +73,7 @@ class Backend:
         else:
             env.update(HOST="127.0.0.1", PORT=str(self.port))
             env.pop("UNIX_SOCKET", None)
-        where = f"unix:{self.uds}" if self.uds else f"127.0.0.1:{self.port}"
-        logger.info("starting %s on %s", binary, where)
+        logger.info("starting %s on %s", binary, f"unix:{self.uds}" if self.uds else f"127.0.0.1:{self.port}")
         self.proc = subprocess.Popen(  # stdout/stderr go to the container log
             [binary, *self.settings.backend_args], env=env,
             # Own session: Ctrl+C reaches the gateway only, which then stops the backend in
@@ -93,21 +87,15 @@ class Backend:
         while True:
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"{self.settings.backend_bin} exited during startup (code {self.proc.returncode})")
-            try:
+            with contextlib.suppress(httpx.TransportError):
                 if (await client.get(self.settings.health_path, timeout=2.0)).status_code == 200:
                     return
-            except httpx.TransportError:
-                pass
             if loop.time() > deadline:
                 raise RuntimeError(f"backend not healthy after {self.settings.startup_timeout}s")
             await asyncio.sleep(0.1)
 
     def watch(self) -> None:
-        """The gateway is useless without its backend: if it dies, exit so the
-        orchestrator restarts the container."""
-        if self.proc is None:
-            return
-
+        """The gateway is useless without its backend: if it dies, exit so the orchestrator restarts us."""
         async def _watch(proc: subprocess.Popen) -> None:
             code = await asyncio.to_thread(proc.wait)
             if not self._stopping:
@@ -115,7 +103,8 @@ class Backend:
                 observability.stop_log_center()  # os._exit skips every cleanup: ship the line above first
                 os._exit(1)
 
-        self._watcher = asyncio.create_task(_watch(self.proc))
+        if self.proc is not None:
+            self._watcher = asyncio.create_task(_watch(self.proc))
 
     async def stop(self) -> None:
         self._stopping = True
@@ -124,11 +113,10 @@ class Backend:
             try:
                 await asyncio.to_thread(self.proc.wait, self.settings.shutdown_grace)
             except subprocess.TimeoutExpired:
-                logger.warning("%s did not stop in %ss; killing it", self.settings.backend_bin,
-                               self.settings.shutdown_grace)
+                logger.warning("%s did not stop in %ss; killing it", self.settings.backend_bin, self.settings.shutdown_grace)
                 self.proc.kill()
                 await asyncio.to_thread(self.proc.wait)
-        if self._watcher is not None:
+        if self._watcher:
             self._watcher.cancel()
         if self._tmpdir:
             shutil.rmtree(self._tmpdir, ignore_errors=True)

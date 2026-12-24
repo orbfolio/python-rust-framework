@@ -1,12 +1,7 @@
-//! Example feature module. Layers, each depending only on the one below it:
-//!
-//! ```text
-//! handlers.rs    HTTP: extract, call the service, shape the response (+ OpenAPI annotations)
-//! schemas.rs     request / response types (serde + utoipa + validation)
-//! service.rs     business rules, no HTTP types
-//! repository.rs  storage (in memory here; a database in a real service)
-//! error.rs       the module's errors, mapped to AppError once
-//! ```
+//! Example feature module, in layers that each depend only on the one below: `handlers` (HTTP and
+//! OpenAPI annotations), `schemas` (request / response types and their validation), `service`
+//! (business rules, no HTTP types), `repository` (storage: in memory here), `error` (mapped to
+//! `AppError` once).
 
 mod error;
 mod handlers;
@@ -19,15 +14,11 @@ pub use repository::TodoRepository;
 pub use service::TodoService;
 
 use crate::state::AppState;
-use utoipa_axum::router::OpenApiRouter;
-use utoipa_axum::routes;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 pub const TAG: &str = "todos";
 
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(handlers::list, handlers::create)).routes(routes!(
-        handlers::get_one,
-        handlers::update,
-        handlers::delete
-    ))
+    let collection = routes!(handlers::list, handlers::create);
+    OpenApiRouter::new().routes(collection).routes(routes!(handlers::get_one, handlers::update, handlers::delete))
 }

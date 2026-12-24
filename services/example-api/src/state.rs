@@ -3,10 +3,8 @@ use crate::modules::todos::{TodoRepository, TodoService};
 use axum::extract::FromRef;
 use std::sync::Arc;
 
-/// Built once at start-up, cloned per request (every field is an `Arc` or a cheap handle).
-///
-/// `FromRef` lets a handler take only what it uses: `State(todos): State<TodoService>`.
-/// Add database pools, HTTP clients and producers here.
+/// Built once, cloned per request (cheap handles only); `FromRef` lets a handler take just its
+/// part (`State<TodoService>`). Add database pools, HTTP clients and producers here.
 #[derive(Clone, FromRef)]
 pub struct AppState {
     pub config: Arc<AppConfig>,

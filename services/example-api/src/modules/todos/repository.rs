@@ -43,16 +43,13 @@ impl TodoRepository {
     }
 
     pub async fn replace(&self, todo: Todo) -> Result<Todo, TodoError> {
-        match self.items.write().await.get_mut(&todo.id) {
-            Some(slot) => {
-                *slot = todo.clone();
-                Ok(todo)
-            }
-            None => Err(TodoError::NotFound(todo.id)),
-        }
+        let mut items = self.items.write().await;
+        let slot = items.get_mut(&todo.id).ok_or(TodoError::NotFound(todo.id))?;
+        *slot = todo.clone();
+        Ok(todo)
     }
 
     pub async fn remove(&self, id: Uuid) -> Result<(), TodoError> {
-        self.items.write().await.remove(&id).map(|_| ()).ok_or(TodoError::NotFound(id))
+        self.items.write().await.remove(&id).map(drop).ok_or(TodoError::NotFound(id))
     }
 }

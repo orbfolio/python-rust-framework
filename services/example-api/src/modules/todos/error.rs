@@ -1,8 +1,7 @@
 use prf_core::error::AppError;
 use uuid::Uuid;
 
-/// What can go wrong in this module, in its own words. The service returns it; the `From`
-/// below is the only place that decides the HTTP status.
+/// The module's errors; the `From` below is the only place that decides their HTTP status.
 #[derive(Debug, thiserror::Error)]
 pub enum TodoError {
     #[error("todo {0} not found")]

@@ -33,25 +33,23 @@ pub struct UpdateTodo {
     pub done: Option<bool>,
 }
 
-fn check_title(checks: &mut Checks, title: &str) {
-    checks.check(!title.trim().is_empty(), "title", "must not be empty");
-    checks.check(title.chars().count() <= MAX_TITLE_CHARS, "title", "must be at most 200 characters");
+fn check_title(mut checks: Checks, title: Option<&str>) -> Checks {
+    if let Some(title) = title {
+        checks.check(!title.trim().is_empty(), "title", "must not be empty");
+        checks.check(title.chars().count() <= MAX_TITLE_CHARS, "title", "must be at most 200 characters");
+    }
+    checks
 }
 
 impl Validate for CreateTodo {
     fn validate(&self) -> Result<(), Vec<FieldError>> {
-        let mut checks = Checks::new("body");
-        check_title(&mut checks, &self.title);
-        checks.finish()
+        check_title(Checks::new("body"), Some(&self.title)).finish()
     }
 }
 
 impl Validate for UpdateTodo {
     fn validate(&self) -> Result<(), Vec<FieldError>> {
-        let mut checks = Checks::new("body");
-        if let Some(title) = &self.title {
-            check_title(&mut checks, title);
-        }
+        let mut checks = check_title(Checks::new("body"), self.title.as_deref());
         checks.check(self.title.is_some() || self.done.is_some(), "", "nothing to update");
         checks.finish()
     }

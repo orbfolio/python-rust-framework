@@ -1,9 +1,5 @@
-"""The ASGI application uvicorn serves: lifespan starts/stops the backend, every HTTP
-request is forwarded. Plain ASGI (no FastAPI): one less layer between uvicorn and Rust.
-
-    uvicorn app.main:app --host 0.0.0.0 --port 8000
-    uvicorn app.main:create_app --factory ...       # same, built on demand
-"""
+"""The plain ASGI app uvicorn serves (`app`, or `create_app` with --factory): lifespan
+starts/stops the backend, every HTTP request is forwarded."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +7,7 @@ import logging
 from . import observability
 from .backend import Backend
 from .config import Settings
-from .proxy import error_response, forward
+from .proxy import send_error, forward
 
 logger = logging.getLogger("gateway")
 
@@ -53,18 +49,13 @@ def create_app(settings: Settings | None = None):
                 return
 
     async def app(scope, receive, send) -> None:
-        kind = scope["type"]
-        if kind == "http":
-            client = state.get("client")
-            if client is None:  # lifespan disabled (--lifespan off) or startup not finished
-                status, headers, body = error_response(503, "service_unavailable", "Backend not started")
-                await send({"type": "http.response.start", "status": status, "headers": headers})
-                await send({"type": "http.response.body", "body": body})
-                return
+        if scope["type"] == "http":
+            if (client := state.get("client")) is None:  # --lifespan off, or startup not finished
+                return await send_error(send, 503, "service_unavailable", "Backend not started")
             await forward(client, scope, receive, send, settings.body_limit)
-        elif kind == "lifespan":
+        elif scope["type"] == "lifespan":
             await lifespan(receive, send)
-        elif kind == "websocket":
+        elif scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1011})  # not proxied (yet)
 
     return app

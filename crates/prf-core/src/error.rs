@@ -1,14 +1,5 @@
-//! One error type, one JSON shape.
-//!
-//! Handlers return [`AppResult<T>`]; every failure (a handler's error, a rejected extractor, a
-//! timeout, a panic, an unknown route) answers
-//!
-//! ```json
-//! {"status_code": 422, "error": "validation_error", "message": "Validation failed",
-//!  "details": [{"loc": "body.title", "message": "must not be empty"}]}
-//! ```
-//!
-//! The uvicorn gateway answers its own failures (backend down or too slow) in the same shape.
+//! One error type, one JSON shape ([`ErrorBody`]) for every failure: handler errors, rejected
+//! extractors, timeouts, panics, unknown routes, and the uvicorn gateway's own.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -43,34 +34,46 @@ pub struct ErrorBody {
     pub details: Vec<FieldError>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum AppError {
-    #[error("{0}")]
-    BadRequest(String),
-    #[error("{0}")]
-    Unauthorized(String),
-    #[error("{0}")]
-    Forbidden(String),
-    #[error("{0}")]
-    NotFound(String),
-    #[error("{0}")]
-    Conflict(String),
-    #[error("Validation failed")]
-    Validation(Vec<FieldError>),
-    #[error("{0}")]
-    TooManyRequests(String),
+/// One `Variant(message)` per status, plus the variants that carry more.
+macro_rules! app_error {
+    ($($(#[$doc:meta])* $variant:ident => $status:ident,)*) => {
+        #[derive(Debug, thiserror::Error)]
+        pub enum AppError {
+            $($(#[$doc])* #[error("{0}")] $variant(String),)*
+            #[error("Validation failed")]
+            Validation(Vec<FieldError>),
+            /// Any other status, for the rare case the variants above do not fit.
+            #[error("{message}")]
+            Status { status: StatusCode, message: String },
+            /// A bug or an unexpected failure: logged in full, answered as a bare 500.
+            #[error(transparent)]
+            Internal(#[from] anyhow::Error),
+        }
+
+        impl AppError {
+            pub fn status(&self) -> StatusCode {
+                match self {
+                    $(Self::$variant(_) => StatusCode::$status,)*
+                    Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                    Self::Status { status, .. } => *status,
+                    Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                }
+            }
+        }
+    };
+}
+
+app_error! {
+    BadRequest => BAD_REQUEST,
+    Unauthorized => UNAUTHORIZED,
+    Forbidden => FORBIDDEN,
+    NotFound => NOT_FOUND,
+    Conflict => CONFLICT,
+    TooManyRequests => TOO_MANY_REQUESTS,
     /// A dependency (database, upstream API) is down: 503.
-    #[error("{0}")]
-    Unavailable(String),
+    Unavailable => SERVICE_UNAVAILABLE,
     /// The request or a dependency took too long: 504.
-    #[error("{0}")]
-    Timeout(String),
-    /// Any other status, for the rare case the variants above do not fit.
-    #[error("{message}")]
-    Status { status: StatusCode, message: String },
-    /// A bug or an unexpected failure: logged in full, answered as a bare 500.
-    #[error(transparent)]
-    Internal(#[from] anyhow::Error),
+    Timeout => GATEWAY_TIMEOUT,
 }
 
 impl AppError {
@@ -86,26 +89,9 @@ impl AppError {
         Self::Internal(anyhow::anyhow!("{message}"))
     }
 
-    pub fn status(&self) -> StatusCode {
-        match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
-            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            Self::Status { status, .. } => *status,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-
     /// The `error` field of the body.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Validation(_) => "validation_error",
             Self::Internal(_) => "internal_error",
             Self::Timeout(_) => "gateway_timeout",
             other => code_of(other.status()),

@@ -1,6 +1,5 @@
-//! Elastic APM over OTLP/HTTP: APM Server takes `POST <server>/v1/traces` with the secret token
-//! as a bearer token, and maps a `server` span to a transaction and its `exception` events to
-//! errors.
+//! Elastic APM over OTLP/HTTP (`POST <server>/v1/traces`, bearer secret token): APM Server maps a
+//! `server` span to a transaction and its `exception` events to errors.
 
 use crate::config::ApmConfig;
 use axum::http::HeaderMap;
@@ -8,23 +7,18 @@ use opentelemetry::KeyValue;
 use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
-use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
-use std::collections::HashMap;
+use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter, Tracer};
+use opentelemetry_sdk::{Resource, error::OTelSdkResult};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(super) fn provider(server_url: &str, config: &ApmConfig) -> anyhow::Result<SdkTracerProvider> {
-    let mut headers = HashMap::new();
-    if let Some(token) = &config.secret_token {
-        headers.insert("Authorization".to_string(), format!("Bearer {}", token.expose()));
-    }
+    let headers = config.secret_token.iter().map(|t| ("Authorization".to_string(), format!("Bearer {}", t.expose())));
     // Built off the async runtime: a blocking client must not be created or dropped on it.
     let client = std::thread::spawn(|| reqwest::blocking::Client::builder().timeout(EXPORT_TIMEOUT).build())
         .join()
@@ -33,14 +27,15 @@ pub(super) fn provider(server_url: &str, config: &ApmConfig) -> anyhow::Result<S
         .with_http()
         .with_http_client(client)
         .with_endpoint(format!("{}/v1/traces", server_url.trim_end_matches('/')))
-        .with_headers(headers)
+        .with_headers(headers.collect())
         .with_timeout(EXPORT_TIMEOUT)
         .build()?;
+    let environment = config.environment.clone();
     let resource = Resource::builder()
         .with_service_name(config.service_name.clone())
         .with_attributes([
-            KeyValue::new("deployment.environment", config.environment.clone()),
-            KeyValue::new("deployment.environment.name", config.environment.clone()),
+            KeyValue::new("deployment.environment", environment.clone()),
+            KeyValue::new("deployment.environment.name", environment),
         ])
         .build();
     let exporter = Reporting { inner: exporter, server: server_url.to_string(), last_report: Mutex::new(None) };
@@ -83,26 +78,19 @@ impl<E: SpanExporter> SpanExporter for Reporting<E> {
     }
 }
 
-pub(super) fn layer<S>(
-    provider: &SdkTracerProvider,
-) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>
+pub(super) fn layer<S>(provider: &SdkTracerProvider) -> OpenTelemetryLayer<S, Tracer>
 where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
-    tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("prf-core"))
-        .with_error_records_to_exceptions(true)
-        .with_threads(false)
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("prf-core"));
+    layer.with_error_records_to_exceptions(true).with_threads(false)
 }
 
 /// Makes `span` a child of the caller's trace when the request carries a W3C `traceparent`.
-/// Does nothing without one, or when APM is off.
 pub fn continue_trace(span: &tracing::Span, headers: &HeaderMap) {
-    if !headers.contains_key("traceparent") {
-        return;
+    if headers.contains_key("traceparent") {
+        let _ = span.set_parent(TraceContextPropagator::new().extract(&Headers(headers)));
     }
-    let parent = TraceContextPropagator::new().extract(&Headers(headers));
-    let _ = span.set_parent(parent);
 }
 
 struct Headers<'a>(&'a HeaderMap);

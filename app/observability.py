@@ -1,16 +1,7 @@
-"""The gateway's own records to the ELK log center (backend failed to start, died, unreachable).
-
-Rust ships everything else, and traces requests to Elastic APM: the gateway does no request
-handling, so it has no transactions of its own to report. Same variables as the Rust side:
-
-    ENABLE_LOG_CENTER, ELK_LOG_NODE, ELK_LOG_INDEX_PREFIX, ELK_LOG_USER, ELK_LOG_PASSWORD,
-    ELK_LOG_LEVEL (default ERROR), ELK_LOG_VERIFY_SSL
-
-Records at ELK_LOG_LEVEL and above go through a bounded queue to a background thread that
-POSTs them to ``<node>/_bulk`` into ``<prefix>-YYYY.MM.DD``. A full queue drops records; a node
-that is down is reported on stderr at most once a minute, never through ``logging`` (that
-would loop). Stdlib only: no dependency added.
-"""
+"""The gateway's own records (backend failed to start, died, unreachable) to the ELK log center,
+with the same variables as the Rust side, which ships everything else. Records go through a
+bounded queue (full: dropped) to a thread that POSTs them to ``<node>/_bulk``; failures go to
+stderr, never through ``logging`` (that would loop). Stdlib only."""
 from __future__ import annotations
 
 import base64
@@ -25,6 +16,7 @@ import sys
 import time
 import traceback
 import urllib.request
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any
 
@@ -40,11 +32,9 @@ _FAILURE_REPORT_INTERVAL = 60.0
 
 
 def _clip(text: str) -> str:
-    """Cut the middle out of an oversized field: its ends say where it started and what failed."""
-    if len(text) <= _MAX_FIELD_CHARS:
-        return text
+    """Cuts the middle out of an oversized field: its ends say where it started and what failed."""
     half = _MAX_FIELD_CHARS // 2
-    return f"{text[:half]}\n... {len(text) - 2 * half} characters cut ...\n{text[-half:]}"
+    return text if len(text) <= _MAX_FIELD_CHARS else f"{text[:half]}\n... {len(text) - 2 * half} characters cut ...\n{text[-half:]}"
 
 
 class ElasticsearchHandler(logging.Handler):
@@ -52,11 +42,8 @@ class ElasticsearchHandler(logging.Handler):
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
-        self.node = settings.elk_log_node.rstrip("/")
-        self.index_prefix = settings.elk_log_index_prefix
-        self.service = settings.service_name
-        self.environment = settings.environment
-        self.host = socket.gethostname()
+        self.node, self.index_prefix = settings.elk_log_node.rstrip("/"), settings.elk_log_index_prefix
+        self.service, self.environment, self.host = settings.service_name, settings.environment, socket.gethostname()
         self._headers = {"Content-Type": "application/x-ndjson"}
         if settings.elk_log_user:
             token = base64.b64encode(f"{settings.elk_log_user}:{settings.elk_log_password}".encode()).decode()
@@ -65,7 +52,7 @@ class ElasticsearchHandler(logging.Handler):
         self._last_failure = 0.0
 
     def document(self, record: logging.LogRecord) -> dict[str, Any]:
-        doc: dict[str, Any] = {
+        return {
             "@timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             "message": record.getMessage().rstrip(),
             "level": record.levelname,
@@ -79,18 +66,16 @@ class ElasticsearchHandler(logging.Handler):
             "line": record.lineno,
             "process": record.process,
             "thread": record.threadName,
+            **({"exception": record.exc_text} if record.exc_text else {}),
         }
-        if record.exc_text:
-            doc["exception"] = record.exc_text
-        return doc
 
     def handle_batch(self, records: list[logging.LogRecord]) -> None:
         lines = []
         for record in records:
             day = datetime.fromtimestamp(record.created, timezone.utc).strftime("%Y.%m.%d")
             # `create`: also valid when the prefix matches a data stream template.
-            lines.append(json.dumps({"create": {"_index": f"{self.index_prefix}-{day}"}}))
-            lines.append(json.dumps(self.document(record), default=str))
+            lines += [json.dumps({"create": {"_index": f"{self.index_prefix}-{day}"}}),
+                      json.dumps(self.document(record), default=str)]
         body = ("\n".join(lines) + "\n").encode()
         try:
             req = urllib.request.Request(f"{self.node}/_bulk", data=body, headers=self._headers, method="POST")
@@ -106,11 +91,10 @@ class ElasticsearchHandler(logging.Handler):
 
     def _report(self, exc: Exception) -> None:
         now = time.monotonic()
-        if self._last_failure and now - self._last_failure < _FAILURE_REPORT_INTERVAL:
-            return
-        self._last_failure = now
-        print(f"WARNING: log center ({self.node}) failed: {exc!r}; dropping records, next report in 60s",
-              file=sys.stderr)
+        if not self._last_failure or now - self._last_failure >= _FAILURE_REPORT_INTERVAL:
+            self._last_failure = now
+            print(f"WARNING: log center ({self.node}) failed: {exc!r}; dropping records, next report in 60s",
+                  file=sys.stderr)
 
 
 class _QueueHandler(logging.handlers.QueueHandler):
@@ -128,47 +112,36 @@ class _QueueHandler(logging.handlers.QueueHandler):
         return record
 
     def enqueue(self, record: logging.LogRecord) -> None:
-        try:
+        with suppress(queue.Full):
             self.queue.put_nowait(record)
-        except queue.Full:
-            pass
 
 
 class _BatchingListener(logging.handlers.QueueListener):
     """Sends what is waiting in the queue in one request; stoppable while the queue is full."""
 
     def _monitor(self) -> None:
-        q = self.queue
         sink: ElasticsearchHandler = self.handlers[0]
-        while True:
-            record = q.get()
-            batch, stop = [], record is self._sentinel
-            if not stop:
+        stop = False
+        while not stop:
+            batch, record = [], self.queue.get()
+            while not (stop := record is self._sentinel):
                 batch.append(record)
-            while not stop and len(batch) < _MAX_BATCH:
+                if len(batch) >= _MAX_BATCH:
+                    break
                 try:
-                    record = q.get_nowait()
+                    record = self.queue.get_nowait()
                 except queue.Empty:
                     break
-                if record is self._sentinel:
-                    stop = True
-                else:
-                    batch.append(record)
-            batch = [r for r in batch if r.levelno >= sink.level]
-            if batch:
+            if batch := [r for r in batch if r.levelno >= sink.level]:
                 sink.handle_batch(batch)
-            if stop:
-                return
 
     def enqueue_sentinel(self) -> None:
         while True:
             try:
                 return self.queue.put_nowait(self._sentinel)
             except queue.Full:
-                try:
+                with suppress(queue.Empty):
                     self.queue.get_nowait()
-                except queue.Empty:
-                    pass
 
 
 _listener: _BatchingListener | None = None

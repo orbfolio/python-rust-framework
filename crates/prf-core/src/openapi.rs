@@ -3,9 +3,8 @@
 use crate::error::{ErrorBody, FieldError};
 use axum::Router;
 use axum::http::header;
-use axum::response::{Html, IntoResponse};
+use axum::response::Html;
 use axum::routing::get;
-use std::sync::Arc;
 use utoipa::openapi::OpenApi;
 use utoipa::{PartialSchema, ToSchema};
 
@@ -13,8 +12,7 @@ pub const SPEC_PATH: &str = "/openapi.json";
 pub const SWAGGER_PATH: &str = "/docs";
 pub const REDOC_PATH: &str = "/redoc";
 
-/// Sets the title and version, and registers the framework's error schemas so handlers can
-/// write `(status = 404, body = ErrorBody)`.
+/// Sets title and version; registers the error schemas for `(status = 404, body = ErrorBody)`.
 pub fn finalize(mut spec: OpenApi, title: &str, version: &str) -> OpenApi {
     spec.info.title = title.to_string();
     spec.info.version = version.to_string();
@@ -26,18 +24,13 @@ pub fn finalize(mut spec: OpenApi, title: &str, version: &str) -> OpenApi {
 
 /// `GET /openapi.json`, `GET /docs`, `GET /redoc`.
 pub fn router<S: Clone + Send + Sync + 'static>(spec: &OpenApi) -> Router<S> {
-    let json: Arc<str> = spec.to_json().unwrap_or_else(|_| "{}".to_string()).into();
-    let title = html_escape(&spec.info.title);
-    let swagger: Arc<str> = swagger_html(&title).into();
-    let redoc: Arc<str> = redoc_html(&title).into();
+    let json = spec.to_json().unwrap_or_else(|_| "{}".to_string());
+    let title = spec.info.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let (swagger, redoc) = (Html(swagger_html(&title)), Html(redoc_html(&title)));
     Router::new()
-        .route(SPEC_PATH, get(move || async move { ([(header::CONTENT_TYPE, "application/json")], json.to_string()) }))
-        .route(SWAGGER_PATH, get(move || async move { Html(swagger.to_string()).into_response() }))
-        .route(REDOC_PATH, get(move || async move { Html(redoc.to_string()).into_response() }))
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+        .route(SPEC_PATH, get(move || async move { ([(header::CONTENT_TYPE, "application/json")], json) }))
+        .route(SWAGGER_PATH, get(move || async move { swagger }))
+        .route(REDOC_PATH, get(move || async move { redoc }))
 }
 
 fn swagger_html(title: &str) -> String {
